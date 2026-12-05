@@ -4,8 +4,8 @@
 编号：M01-F01
 模块：M01 Mobile Quiz Pages
 类型：业务实现
-职责：提供手机与电脑浏览器可用的通用题库练习、Word 导入、判分、错题、会话续做和应用化界面。
-主要函数/类型/入口：题库数据、Word DOCX 本地解析、activateBank、rebuild、saveSession、submitObjective、revealManual、localStorage 持久化
+职责：提供手机与电脑浏览器可用的通用题库练习、Word 导入、题目去重、历史答案回显、错题、会话续做和应用化界面。
+主要函数/类型/入口：题库数据、dedupeQuestions、Word DOCX 本地解析、activateBank、rebuild、saveSession、restoreRecordedState、submitObjective、revealManual
 Agent 阅读提示：先阅读页面结构与内嵌 question-data，再沿内嵌脚本确认题库状态和交互边界。
 版权：狐一狐版权声明占位符
 -->
@@ -73,8 +73,10 @@ Agent 阅读提示：先阅读页面结构与内嵌 question-data，再沿内嵌
         </div>
         <section class="feedback hidden" id="feedback" aria-live="polite">
           <div class="feedback-title" id="feedbackTitle"></div>
+          <div class="feedback-label hidden" id="userAnswerLabel">你的答案</div><div class="feedback-answer hidden" id="feedbackUserAnswer"></div>
           <div class="feedback-label">参考答案</div><div class="feedback-answer" id="feedbackAnswer"></div>
           <div class="feedback-label hidden" id="explanationLabel">答案解析</div><div class="feedback-explanation hidden" id="feedbackExplanation"></div>
+          <div class="answer-actions hidden" id="redoActions"><button id="redoAnswer" type="button">重新作答</button></div>
         </section>
         <nav class="navigation" aria-label="题目导航"><button id="previousButton" type="button">上一题</button><span class="position" id="positionLabel"></span><span class="spacer"></span><button class="primary-button" id="nextButton" type="button">下一题</button></nav>
       </article>
@@ -99,18 +101,23 @@ const STORAGE_KEY="offline-quiz-workbench-v2";
 let records={},savedBanks={},sessions={},lastBankId="";
 try{const saved=JSON.parse(localStorage.getItem(STORAGE_KEY)||"{}");records=saved.records||{};savedBanks=saved.banks||{};sessions=saved.sessions||{};lastBankId=saved.lastBankId||"";}catch(_e){records={};savedBanks={};sessions={};lastBankId="";}
 const DEFAULT_BANK_ID="php-default";
-const banks={[DEFAULT_BANK_ID]:{id:DEFAULT_BANK_ID,name:"PHP期末复习题库",questions:BASE_DATA},...savedBanks};
+function normalizeQuestionPart(value){return String(value||"").normalize("NFKC").toLowerCase().replace(/[\s\p{P}\p{S}_]+/gu,"");}
+function questionFingerprint(question){return [question.type,question.stem,...(question.options||[]).map((option)=>option.text)].map(normalizeQuestionPart).join("|");}
+function dedupeQuestions(questions){const seen=new Map(),kept=[],aliases={};questions.forEach((question)=>{const key=questionFingerprint(question);if(seen.has(key)){aliases[question.id]=seen.get(key).id;}else{seen.set(key,question);kept.push(question);}});return {questions:kept,aliases:aliases,removed:questions.length-kept.length};}
+const defaultDedupe=dedupeQuestions(BASE_DATA);
+const banks={[DEFAULT_BANK_ID]:{id:DEFAULT_BANK_ID,name:"PHP期末复习题库",questions:defaultDedupe.questions,aliases:defaultDedupe.aliases,removed:defaultDedupe.removed},...savedBanks};
 let currentBankId=DEFAULT_BANK_ID,DATA=BASE_DATA,active=[];let index=0;let selected=[];let locked=false;let revealed=false;let autoAdvanceTimer=null;
 const byId=(id)=>document.getElementById(id);
 const chapterFilter=byId("chapterFilter"),typeFilter=byId("typeFilter"),modeFilter=byId("modeFilter"),randomOrder=byId("randomOrder");
 const bankSelect=byId("bankSelect");
 function persist(){try{const otherBanks={};Object.keys(banks).forEach((id)=>{if(id!==DEFAULT_BANK_ID)otherBanks[id]=banks[id];});localStorage.setItem(STORAGE_KEY,JSON.stringify({records:records,banks:otherBanks,sessions:sessions,lastBankId:currentBankId}));return true;}catch(_e){byId("importStatus").textContent="浏览器存储空间不足，无法保存此题库。";return false;}}
 function recordKey(q){return currentBankId+"::"+q.id;}
+function migrateDuplicateRecords(bank){const aliases=bank.aliases||{};Object.entries(aliases).forEach(([duplicateId,keptId])=>{const oldKey=currentBankId+"::"+duplicateId,newKey=currentBankId+"::"+keptId;if(records[oldKey]&&(!records[newKey]||(records[oldKey].time||0)>(records[newKey].time||0)))records[newKey]=records[oldKey];if(records[oldKey])delete records[oldKey];});}
 function refreshBankList(){bankSelect.replaceChildren();Object.values(banks).forEach((bank)=>{const option=document.createElement("option");option.value=bank.id;option.textContent=bank.name;bankSelect.appendChild(option);});bankSelect.value=currentBankId;}
 function populateFilter(select,values,label){select.replaceChildren();const all=document.createElement("option");all.value="all";all.textContent=label;select.appendChild(all);values.forEach((value)=>{const option=document.createElement("option");option.value=value;option.textContent=value;select.appendChild(option);});}
 function validSelectValue(select,value){return Array.from(select.options).some((option)=>option.value===value)?value:"all";}
 function activateBank(id,restore=true){
-  currentBankId=banks[id]?id:DEFAULT_BANK_ID;DATA=banks[currentBankId].questions;
+  currentBankId=banks[id]?id:DEFAULT_BANK_ID;const bank=banks[currentBankId];const deduped=dedupeQuestions(bank.questions||[]);bank.questions=deduped.questions;bank.aliases={...(bank.aliases||{}),...deduped.aliases};bank.removed=(bank.removed||0)+deduped.removed;migrateDuplicateRecords(bank);DATA=bank.questions;
   populateFilter(chapterFilter,Array.from(new Set(DATA.map((q)=>q.chapter))),"全部章节");populateFilter(typeFilter,Array.from(new Set(DATA.map((q)=>q.type))),"全部题型");
   const session=restore?sessions[currentBankId]:null;
   chapterFilter.value=validSelectValue(chapterFilter,session&&session.chapter);typeFilter.value=validSelectValue(typeFilter,session&&session.type);modeFilter.value=validSelectValue(modeFilter,session&&session.mode);randomOrder.checked=Boolean(session&&session.random);
@@ -141,7 +148,7 @@ function rebuild(options={}){
       const byQuestionId=new Map(filtered.map((q)=>[q.id,q]));active=session.order.map((id)=>byQuestionId.get(id)).filter(Boolean);filtered.forEach((q)=>{if(!active.includes(q))active.push(q);});
     }else shuffle(active);
   }
-  let targetId=restore&&session&&session.signature===sessionSignature()?session.questionId:"";
+  let targetId=restore&&session&&session.signature===sessionSignature()?session.questionId:"";if(targetId&&banks[currentBankId].aliases&&banks[currentBankId].aliases[targetId])targetId=banks[currentBankId].aliases[targetId];
   if(restore&&!targetId)targetId=inferLegacyQuestionId(active);
   const restoredIndex=targetId?active.findIndex((q)=>q.id===targetId):-1;index=restoredIndex>=0?restoredIndex:0;render();
   if(restore&&restoredIndex>0)showResumeNotice();
@@ -150,9 +157,15 @@ function updateStats(){
   const prefix=currentBankId+"::",values=Object.keys(records).filter((key)=>key.startsWith(prefix)).map((key)=>records[key]),done=values.length,correct=values.filter((r)=>r.status==="correct").length,wrong=values.filter((r)=>r.status==="wrong").length;
   byId("doneStat").textContent=String(done);byId("correctStat").textContent=String(correct);byId("wrongStat").textContent=String(wrong);
 }
-function clearFeedback(){byId("feedback").classList.add("hidden");byId("manualGrade").classList.add("hidden");byId("feedbackTitle").className="feedback-title";}
-function showAnswer(q,title,className){
+function clearFeedback(){byId("feedback").classList.add("hidden");byId("manualGrade").classList.add("hidden");byId("feedbackTitle").className="feedback-title";byId("userAnswerLabel").classList.add("hidden");byId("feedbackUserAnswer").classList.add("hidden");byId("redoActions").classList.add("hidden");}
+function formatUserAnswer(q,value){
+  if(q.kind==="choice"){return String(value||"").split(",").filter(Boolean).map((label)=>{const option=q.options.find((item)=>item.label===label);return option?label+". "+option.text:label;}).join("\n")||"未记录";}
+  if(q.kind==="judgment")return value==="true"?"正确":value==="false"?"错误":"未记录";
+  return String(value||"").trim()||"未填写内容";
+}
+function showAnswer(q,title,className,userAnswer=null){
   byId("feedback").classList.remove("hidden");byId("feedbackTitle").textContent=title;byId("feedbackTitle").className="feedback-title "+className;
+  const hasUserAnswer=userAnswer!==null;byId("userAnswerLabel").classList.toggle("hidden",!hasUserAnswer);byId("feedbackUserAnswer").classList.toggle("hidden",!hasUserAnswer);byId("feedbackUserAnswer").textContent=hasUserAnswer?formatUserAnswer(q,userAnswer):"";
   let answer=q.answer||"（未提供参考答案）";
   if(q.kind==="choice"&&q.answer_labels&&q.answer_labels.length){
     answer=q.answer_labels.map((label)=>{const option=q.options.find((o)=>o.label===label);return option?label+". "+option.text:label;}).join("\n");
@@ -160,6 +173,18 @@ function showAnswer(q,title,className){
   byId("feedbackAnswer").textContent=answer;
   const hasExplanation=Boolean(q.explanation);
   byId("explanationLabel").classList.toggle("hidden",!hasExplanation);byId("feedbackExplanation").classList.toggle("hidden",!hasExplanation);byId("feedbackExplanation").textContent=q.explanation;
+}
+function restoreRecordedState(q,record){
+  locked=true;revealed=true;
+  if(q.kind==="choice"||q.kind==="judgment"){
+    const chosen=String(record.userAnswer||"").split(",").filter(Boolean);selected=chosen;
+    byId("answerOptions").querySelectorAll("input").forEach((input)=>{input.disabled=true;input.checked=chosen.includes(input.value);const row=input.closest(".option-row");row.classList.toggle("selected",input.checked);const isCorrect=q.kind==="judgment"?input.value===q.judgment_answer:(q.answer_labels||[]).includes(input.value);if(isCorrect)row.classList.add("correct");if(input.checked&&!isCorrect)row.classList.add("incorrect");});
+    byId("submitAnswer").disabled=true;
+  }else{
+    const draft=q.kind==="fill"?byId("fillDraft"):byId("longDraft");draft.value=record.userAnswer||"";draft.disabled=true;byId("showReference").disabled=true;
+  }
+  showAnswer(q,record.status==="correct"?"已做过 · 回答正确":"已做过 · 记录为错题",record.status==="correct"?"good":"bad",record.userAnswer||"");
+  byId("redoActions").classList.remove("hidden");
 }
 function makeOption(label,text,value,checked,disabled,isJudgment){
   const row=document.createElement("label");row.className="option-row"+(isJudgment?" judgment-option":"")+(checked?" selected":"");
@@ -199,6 +224,7 @@ function render(){
   const autoGrade=q.kind==="judgment"||(q.kind==="choice"&&!q.multi);
   byId("submitAnswer").classList.toggle("hidden",autoGrade);byId("submitAnswer").textContent=q.kind==="choice"&&q.multi?"提交多选":"提交答案";
   byId("choiceInstruction").classList.toggle("hidden",!objective);byId("choiceInstruction").textContent=q.multi?"多选：选好后按回车提交，也可点击“提交多选”。":"点选即判分；答对自动进入下一题，答错后按回车继续。";
+  const record=records[recordKey(q)];if(record)restoreRecordedState(q,record);
   saveSession(q.id);
 }
 function saveRecord(q,status,userAnswer){records[recordKey(q)]={status:status,userAnswer:userAnswer||"",time:Date.now()};persist();updateStats();}
@@ -208,12 +234,12 @@ function submitObjective(){
   if(q.kind==="judgment")correct=selected[0]===q.judgment_answer&&Boolean(q.judgment_answer);
   else{const expected=(q.answer_labels||[]).slice().sort(),actual=selected.slice().sort();correct=expected.length>0&&expected.length===actual.length&&expected.every((v,i)=>v===actual[i]);}
   locked=true;byId("answerOptions").querySelectorAll("input").forEach((input)=>{input.disabled=true;const row=input.closest(".option-row");const value=input.value;const isCorrect=q.kind==="judgment"?value===q.judgment_answer:(q.answer_labels||[]).includes(value);if(isCorrect)row.classList.add("correct");if(input.checked&&!isCorrect)row.classList.add("incorrect");});
-  byId("submitAnswer").disabled=true;saveRecord(q,correct?"correct":"wrong",selected.join(","));showAnswer(q,correct?"回答正确":"回答不正确",correct?"good":"bad");
+  const userAnswer=selected.join(",");byId("submitAnswer").disabled=true;saveRecord(q,correct?"correct":"wrong",userAnswer);showAnswer(q,correct?"回答正确":"回答不正确",correct?"good":"bad",userAnswer);
   if(correct){if(index<active.length-1)saveSession(active[index+1].id);autoAdvanceTimer=setTimeout(()=>{if(index<active.length-1)move(1);},850);}
 }
 function revealManual(){
   const q=currentQuestion();revealed=true;const draft=q.kind==="fill"?byId("fillDraft").value:byId("longDraft").value;
-  showAnswer(q,"请对照参考答案", "neutral");byId("manualGrade").classList.remove("hidden");byId("showReference").disabled=true;
+  showAnswer(q,"请对照参考答案", "neutral",draft);byId("manualGrade").classList.remove("hidden");byId("showReference").disabled=true;
   if(q.kind==="fill")byId("fillDraft").disabled=true;else byId("longDraft").disabled=true;
   byId("manualGrade").dataset.userAnswer=draft;
 }
@@ -221,6 +247,7 @@ function move(delta){if(!active.length)return;if(autoAdvanceTimer){clearTimeout(
 chapterFilter.addEventListener("change",()=>rebuild());typeFilter.addEventListener("change",()=>rebuild());modeFilter.addEventListener("change",()=>rebuild());randomOrder.addEventListener("change",()=>rebuild());
 bankSelect.addEventListener("change",()=>activateBank(bankSelect.value,true));
 byId("submitAnswer").addEventListener("click",submitObjective);byId("showReference").addEventListener("click",revealManual);
+byId("redoAnswer").addEventListener("click",()=>{const q=currentQuestion();delete records[recordKey(q)];persist();render();});
 byId("manualGrade").addEventListener("click",(event)=>{const button=event.target.closest("button[data-grade]");if(!button)return;const q=currentQuestion();saveRecord(q,button.dataset.grade,byId("manualGrade").dataset.userAnswer);byId("feedbackTitle").textContent=button.dataset.grade==="correct"?"已记为答对":"已加入错题";byId("feedbackTitle").className="feedback-title "+(button.dataset.grade==="correct"?"good":"bad");byId("manualGrade").classList.add("hidden");});
 byId("previousButton").addEventListener("click",()=>move(-1));byId("nextButton").addEventListener("click",()=>move(1));
 byId("restartGroup").addEventListener("click",()=>{index=0;render();});
@@ -282,7 +309,7 @@ function parseImportedQuestions(lines){
   finish();return questions;
 }
 byId("importButton").addEventListener("click",()=>byId("fileInput").click());
-byId("fileInput").addEventListener("change",async(event)=>{const file=event.target.files&&event.target.files[0];if(!file)return;byId("importStatus").textContent="正在本地读取 Word 文档…";try{const lines=await readDocxParagraphs(file),questions=parseImportedQuestions(lines);if(!questions.length)throw new Error("未识别到题目。题目需有编号，选择题使用 A-D 选项，答案标记为“答案：”。");const id="import-"+Date.now(),name=file.name.replace(/\.docx$/i,"");banks[id]={id:id,name:name,questions:questions};if(!persist()){delete banks[id];throw new Error("题库没有保存，请清理浏览器存储空间后重试。");}const typeCounts={};questions.forEach((q)=>{typeCounts[q.type]=(typeCounts[q.type]||0)+1;});byId("importStatus").textContent="已导入 "+questions.length+" 题（"+Object.entries(typeCounts).map(([type,count])=>type+count).join("、")+"）："+name;activateBank(id);}catch(error){byId("importStatus").textContent=error.message||"导入失败。";}finally{event.target.value="";}});
+byId("fileInput").addEventListener("change",async(event)=>{const file=event.target.files&&event.target.files[0];if(!file)return;byId("importStatus").textContent="正在本地读取 Word 文档…";try{const lines=await readDocxParagraphs(file),questions=parseImportedQuestions(lines);if(!questions.length)throw new Error("未识别到题目。题目需有编号，选择题使用 A-D 选项，答案标记为“答案：”。");const deduped=dedupeQuestions(questions),id="import-"+Date.now(),name=file.name.replace(/\.docx$/i,"");banks[id]={id:id,name:name,questions:deduped.questions,aliases:deduped.aliases,removed:deduped.removed};if(!persist()){delete banks[id];throw new Error("题库没有保存，请清理浏览器存储空间后重试。");}const typeCounts={};deduped.questions.forEach((q)=>{typeCounts[q.type]=(typeCounts[q.type]||0)+1;});byId("importStatus").textContent="已识别 "+questions.length+" 题，去重 "+deduped.removed+" 题，保留 "+deduped.questions.length+" 题（"+Object.entries(typeCounts).map(([type,count])=>type+count).join("、")+"）："+name;activateBank(id);}catch(error){byId("importStatus").textContent=error.message||"导入失败。";}finally{event.target.value="";}});
 refreshBankList();activateBank(banks[lastBankId]?lastBankId:DEFAULT_BANK_ID,true);
 })();
 </script>
