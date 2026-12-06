@@ -5,7 +5,7 @@
 模块：M01 Mobile Quiz Pages
 类型：业务实现
 职责：提供手机与电脑浏览器可用的通用题库练习、Word 导入、题目去重、历史答案回显、错题、会话续做和应用化界面。
-主要函数/类型/入口：dedupeQuestions、activateBank、rebuild、saveSession、restartGroup、restoreRecordedState、submitObjective、revealManual、Word DOCX 本地解析
+主要函数/类型/入口：dedupeQuestions、activateBank、rebuild、restartGroup、restoreRecordedState、showAnswer、revealManual、readDocxParagraphs、parseImportedQuestions
 Agent 阅读提示：先阅读页面结构与内嵌 question-data，再沿内嵌脚本确认题库状态和交互边界。
 版权：狐一狐版权声明占位符
 -->
@@ -68,6 +68,7 @@ Agent 阅读提示：先阅读页面结构与内嵌 question-data，再沿内嵌
         <div class="writing-area hidden" id="writingArea">
           <input class="hidden" id="fillDraft" type="text" autocomplete="off" aria-label="填写答案">
           <textarea class="hidden" id="longDraft" aria-label="作答内容"></textarea>
+          <p class="hidden" id="drawingHint">可先在纸上画图，也可在这里记录要点。完成后查看原图，自行判定。</p>
           <div class="answer-actions"><button class="primary-button" id="showReference" type="button">显示参考答案</button></div>
           <div class="manual-grade hidden" id="manualGrade"><button type="button" data-grade="correct">我答对了</button><button type="button" data-grade="wrong">记为错题</button></div>
         </div>
@@ -171,6 +172,17 @@ function showAnswer(q,title,className,userAnswer=null){
     answer=q.answer_labels.map((label)=>{const option=q.options.find((o)=>o.label===label);return option?label+". "+option.text:label;}).join("\n");
   }else if(q.kind==="judgment"&&q.judgment_answer){answer=q.judgment_answer==="true"?"正确":"错误";}
   byId("feedbackAnswer").textContent=answer;
+  if(q.answerImages?.length){
+    if(!q.answer)byId("feedbackAnswer").textContent="";
+    for(const [index,source] of q.answerImages.entries()){
+      if(!/^data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/.test(source))continue;
+      const image=document.createElement("img");
+      image.src=source;
+      image.alt="参考答案图 "+(index+1);
+      image.style.cssText="display:block;max-width:100%;height:auto;margin:8px 0;";
+      byId("feedbackAnswer").append(image);
+    }
+  }
   const hasExplanation=Boolean(q.explanation);
   byId("explanationLabel").classList.toggle("hidden",!hasExplanation);byId("feedbackExplanation").classList.toggle("hidden",!hasExplanation);byId("feedbackExplanation").textContent=q.explanation;
 }
@@ -207,7 +219,11 @@ function render(){
   if(!hasQuestion){byId("positionLabel").textContent="0 / 0";byId("progressFill").style.width="0";saveSession("");return;}
   if(index>=active.length)index=active.length-1;
   const q=currentQuestion();selected=[];locked=false;revealed=false;if(autoAdvanceTimer){clearTimeout(autoAdvanceTimer);autoAdvanceTimer=null;}clearFeedback();
-  byId("chapterLabel").textContent=q.chapter;byId("typeLabel").textContent=q.type;byId("questionStem").textContent=q.stem||"（题干未能识别）";
+  byId("chapterLabel").textContent=q.chapter;byId("typeLabel").textContent=q.type;
+  const selfCheckOptions=q.kind==="manual"&&q.options?.length
+    ? "\n\n"+q.options.map(option=>option.label+". "+option.text).join("\n")
+    : "";
+  byId("questionStem").textContent=(q.stem||"（题干未能识别）")+selfCheckOptions;
   byId("positionLabel").textContent=(index+1)+" / "+active.length;byId("progressFill").style.width=((index+1)/active.length*100)+"%";
   byId("previousButton").disabled=index===0;byId("nextButton").disabled=index===active.length-1;
   const objective=q.kind==="choice"||q.kind==="judgment";
@@ -219,6 +235,7 @@ function render(){
     q.options.forEach((o)=>options.append(makeOption(o.label,o.text,o.label,false,false,false)));
   }
   byId("fillDraft").classList.toggle("hidden",q.kind!=="fill");byId("longDraft").classList.toggle("hidden",q.kind!=="manual");
+  byId("drawingHint").classList.toggle("hidden",!q.answerImages?.length);
   byId("fillDraft").value="";byId("longDraft").value="";byId("fillDraft").disabled=false;byId("longDraft").disabled=false;
   byId("submitAnswer").disabled=false;byId("showReference").disabled=false;
   const autoGrade=q.kind==="judgment"||(q.kind==="choice"&&!q.multi);
@@ -283,49 +300,150 @@ async function readDocxParagraphs(file){
   const buffer=await file.arrayBuffer(),view=new DataView(buffer);let end=-1;
   for(let i=view.byteLength-22;i>=Math.max(0,view.byteLength-65558);i--){if(view.getUint32(i,true)===0x06054b50){end=i;break;}}
   if(end<0)throw new Error("文件不是有效的 DOCX 文档。");
-  const entries=view.getUint16(end+10,true);let cursor=view.getUint32(end+16,true);let xmlBytes=null;const decoder=new TextDecoder("utf-8");
+  const entries=view.getUint16(end+10,true),files=new Map();
+  let cursor=view.getUint32(end+16,true);
+  const decoder=new TextDecoder("utf-8");
   for(let i=0;i<entries;i++){
     if(view.getUint32(cursor,true)!==0x02014b50)throw new Error("DOCX 文件目录损坏。");
     const method=view.getUint16(cursor+10,true),compressedSize=view.getUint32(cursor+20,true),nameLength=view.getUint16(cursor+28,true),extraLength=view.getUint16(cursor+30,true),commentLength=view.getUint16(cursor+32,true),localOffset=view.getUint32(cursor+42,true);
     const name=decoder.decode(new Uint8Array(buffer,cursor+46,nameLength));
-    if(name==="word/document.xml"){
-      const localNameLength=view.getUint16(localOffset+26,true),localExtraLength=view.getUint16(localOffset+28,true),start=localOffset+30+localNameLength+localExtraLength,compressed=new Uint8Array(buffer,start,compressedSize);
-      if(method===0)xmlBytes=compressed;
-      else if(method===8){const stream=new Blob([compressed]).stream().pipeThrough(new DecompressionStream("deflate-raw"));xmlBytes=new Uint8Array(await new Response(stream).arrayBuffer());}
-      else throw new Error("当前 DOCX 使用了不支持的压缩格式。");
-      break;
-    }
+    files.set(name,{method,compressedSize,localOffset});
     cursor+=46+nameLength+extraLength+commentLength;
   }
-  if(!xmlBytes)throw new Error("没有找到 Word 正文。");
-  const xml=new DOMParser().parseFromString(decoder.decode(xmlBytes),"application/xml");if(xml.querySelector("parsererror"))throw new Error("Word 正文读取失败。");
-  return Array.from(xml.getElementsByTagNameNS("*","p")).flatMap((paragraph)=>{let text="";const walk=(node)=>{for(const child of node.childNodes){if(child.nodeType===3)continue;if(child.localName==="t")text+=child.textContent;else if(child.localName==="tab")text+=" ";else if(child.localName==="br")text+="\n";else walk(child);}};walk(paragraph);return text.replace(/\u0000/g,"").split(/\n+/).map((line)=>line.trim()).filter(Boolean);});
+  async function readPart(name){
+    const part=files.get(name);
+    if(!part)return null;
+    const {method,compressedSize,localOffset}=part;
+    const start=localOffset+30+view.getUint16(localOffset+26,true)+view.getUint16(localOffset+28,true);
+    const bytes=new Uint8Array(buffer,start,compressedSize);
+    if(method===0)return bytes;
+    if(method!==8)throw new Error("当前 DOCX 使用了不支持的压缩格式。");
+    return new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer());
+  }
+  async function readXml(name){
+    const bytes=await readPart(name);
+    if(!bytes)return null;
+    const xml=new DOMParser().parseFromString(decoder.decode(bytes),"application/xml");
+    if(xml.querySelector("parsererror"))throw new Error("Word 文档结构读取失败。");
+    return xml;
+  }
+  const [xml,numbering,relations]=await Promise.all(["word/document.xml","word/numbering.xml","word/_rels/document.xml.rels"].map(readXml));
+  if(!xml)throw new Error("没有找到 Word 正文。");
+  const elements=(node,name)=>Array.from(node?.getElementsByTagNameNS("*",name)||[]);
+  const attr=(node,name)=>Array.from(node?.attributes||[]).find((item)=>item.localName===name)?.value;
+  const definitions=new Map(elements(numbering,"abstractNum").map((node)=>[attr(node,"abstractNumId"),node]));
+  const lists=new Map(elements(numbering,"num").map((node)=>[attr(node,"numId"),node]));
+  const counters=new Map();
+  function listPrefix(paragraph){
+    const properties=Array.from(paragraph.children).find((node)=>node.localName==="pPr");
+    const list=elements(properties,"numPr")[0];
+    const id=attr(elements(list,"numId")[0],"val"),level=attr(elements(list,"ilvl")[0],"val")||"0";
+    if(level!=="0"||!lists.has(id))return "";
+    const definition=definitions.get(attr(elements(lists.get(id),"abstractNumId")[0],"val"));
+    const first=elements(definition,"lvl").find((node)=>attr(node,"ilvl")==="0");
+    const format=attr(elements(first,"numFmt")[0],"val");
+    if(format!=="decimal"&&format!=="upperLetter")return "";
+    const override=elements(lists.get(id),"lvlOverride").find((node)=>attr(node,"ilvl")==="0");
+    const start=attr(elements(override,"startOverride")[0],"val")||attr(elements(first,"start")[0],"val")||1;
+    const count=(counters.get(id)??(Number(start)-1))+1;
+    counters.set(id,count);
+    return (format==="decimal"?count:String.fromCharCode(64+count))+". ";
+  }
+  const imagePaths=new Map(elements(relations,"Relationship")
+    .filter((node)=>node.getAttribute("Type")?.endsWith("/image")&&node.getAttribute("TargetMode")!=="External")
+    .map((node)=>[node.getAttribute("Id"),node.getAttribute("Target")]));
+  const output=[];
+  for(const paragraph of elements(xml,"p")){
+    let text="";
+    function walk(node){
+      for(const child of node.children){
+        if(child.localName==="t")text+=child.textContent;
+        else if(child.localName==="tab")text+=" ";
+        else if(child.localName==="br")text+="\n";
+        else if(child.localName!=="p")walk(child);
+      }
+    }
+    walk(paragraph);
+    if(text.trim())output.push(...(listPrefix(paragraph)+text).replace(/\u0000/g,"").split(/\n+/).map((line)=>line.trim()).filter(Boolean));
+    for(const image of [...elements(paragraph,"blip"),...elements(paragraph,"imagedata")]){
+      const target=imagePaths.get(attr(image,"embed")||attr(image,"id"));
+      const match=target?.match(/^media\/[^/]+\.(png|jpe?g|gif|webp)$/i);
+      if(!match)continue;
+      const bytes=await readPart("word/"+target);
+      if(!bytes)continue;
+      const mime=match[1].toLowerCase().replace(/^jpg$/,"jpeg");
+      const source=await new Promise((resolve,reject)=>{
+        const reader=new FileReader();
+        reader.onload=()=>resolve(reader.result);
+        reader.onerror=()=>reject(reader.error);
+        reader.readAsDataURL(new Blob([bytes],{type:"image/"+mime}));
+      });
+      output.push({image:source});
+    }
+  }
+  return output;
 }
 function parseImportedQuestions(lines){
-  const questions=[];let current=null,chapter="未分章",programming=false;
-  const marker=/^\s*(\d+)\s*[.．、)]\s*(?:【([^】]+)】)?\s*(.*)$/;
+  const questions=[];let current=null,chapter="未分章",programming=false,sectionType="";
+  const marker=/^\s*(?:第\s*(\d+)\s*题[：:]?|(\d+)\s*[.．、)）])\s*(?:【([^】]+)】)?\s*(.*)$/;
   const optionPattern=/(?<![A-Za-z0-9])[A-D][.．、]\s*/;
   function finish(){
     if(!current)return;
     const stem=[],optionMap={};
     current.before.forEach((line)=>{const regex=/(?<![A-Za-z0-9])([A-D])[.．、]\s*/g,matches=Array.from(line.matchAll(regex));const looksLike=matches.length>0&&(matches.length>=2||!line.slice(0,matches[0].index).trim());if(!looksLike){stem.push(line);return;}const prefix=line.slice(0,matches[0].index).trim();if(prefix)stem.push(prefix);matches.forEach((match,index)=>{const end=index+1<matches.length?matches[index+1].index:line.length;const value=line.slice(match.index+match[0].length,end).trim();if(value)optionMap[match[1]]=(optionMap[match[1]]?optionMap[match[1]]+" ":"")+value;});});
-    const options=Object.keys(optionMap).map((label)=>({label:label,text:optionMap[label]}));const answer=current.answers.join("\n").trim(),compact=answer.replace(/[\s、,，/；;]/g,"");let labels=/^[A-D]{1,4}$/.test(compact)?Array.from(compact):Array.from(answer.matchAll(/(?:^|[^A-Za-z0-9])([A-D])(?:[.、,，]|$)/g),m=>m[1]);
-    const type=current.type||"";let kind="manual",multi=false,judgment="";
-    if(/判断|正误/.test(type)||(!options.length&&/^(对|错|正确|错误|√|×|T|F)$/i.test(compact))){kind="judgment";judgment=/^(错|错误|×|F)$/i.test(compact)?"false":/^(对|正确|√|T)$/i.test(compact)?"true":"";}
+    const options=Object.keys(optionMap).map((label)=>({label:label,text:optionMap[label]}));
+    let stemText=stem.join("\n").trim(),answer=current.answers.join("\n").trim();
+    const type=current.images.length&&current.type==="应用题"?"绘图题":current.type||"";
+    const inlinePattern=/判断|正误/.test(type)?/[（(]\s*([√×✓✗对错])\s*[）)]/:options.length?/[（(]\s*([A-D]{1,4})\s*[）)]/:null;
+    if(inlinePattern){
+      const inline=stemText.match(inlinePattern);
+      if(inline){
+        if(!answer)answer=inline[1].replace("✓","√").replace("✗","×");
+        stemText=stemText.replace(inlinePattern,"（ ）");
+      }
+    }
+    const compact=answer.replace(/[\s、,，/；;]/g,"");let labels=/^[A-D]{1,4}$/.test(compact)?Array.from(compact):Array.from(answer.matchAll(/(?:^|[^A-Za-z0-9])([A-D])(?:[.、,，]|$)/g),m=>m[1]);
+    let kind="manual",multi=false,judgment="";
+    if(current.images.length||type==="应用题"||type==="绘图题")kind="manual";
+    else if(/判断|正误/.test(type)||(!options.length&&/^(对|错|正确|错误|√|×|T|F)$/i.test(compact))){kind="judgment";judgment=/^(错|错误|×|F)$/i.test(compact)?"false":/^(对|正确|√|T)$/i.test(compact)?"true":"";}
     else if(/填空/.test(type)||(!programming&&!options.length&&/_{2,}|（\s*）|\(\s*\)/.test(stem.join("\n"))))kind="fill";
-    else if(options.length||/选择/.test(type)){kind="choice";multi=/多选/.test(type)||labels.length>1;}
+    else if(options.length||/选择|选题/.test(type)){kind="choice";multi=/多选|多项/.test(type)||labels.length>1;}
     else kind="manual";
-    questions.push({id:"q"+(questions.length+1),number:current.number,chapter:current.chapter||chapter,type:type||(kind==="choice"?(multi?"多选题":"单选题"):kind==="judgment"?"判断题":kind==="fill"?"填空题":"问答题"),kind:kind,multi:multi,stem:stem.join("\n").trim(),options:options,answer:answer,answer_labels:labels,judgment_answer:judgment,explanation:current.explanations.join("\n").trim()});current=null;
+    if((kind==="choice"&&(options.length<2||!labels.length||labels.some(label=>!options.some(option=>option.label===label))))||
+       (kind==="judgment"&&!judgment))kind="manual";
+    questions.push({id:"q"+(questions.length+1),number:current.number,chapter:current.chapter||chapter,type:type||(kind==="choice"?(multi?"多选题":"单选题"):kind==="judgment"?"判断题":kind==="fill"?"填空题":"问答题"),kind:kind,multi:multi,stem:stemText,options:options,answer:answer,answerImages:current.images,answer_labels:labels,judgment_answer:judgment,explanation:current.explanations.join("\n").trim()});current=null;
   }
   for(let i=0;i<lines.length;i++){
     const line=lines[i];
-    if(/^第[一二三四五六七八九十百0-9]+[章节]/.test(line)){finish();chapter=line;programming=false;continue;}
-    if(/^(程序题|编程题|代码题|编程练习)/.test(line)){finish();programming=true;continue;}
-    const match=line.match(marker);let optionNearby=Boolean(match&&optionPattern.test(match[3]));
-    if(match&&!match[2]&&!programming&&!optionNearby){for(let j=i+1;j<Math.min(lines.length,i+7);j++){if(marker.test(lines[j]))break;if(optionPattern.test(lines[j])){optionNearby=true;break;}}}
-    if(match&&(match[2]||programming||optionNearby)){finish();current={number:Number(match[1]),type:match[2]||"",chapter:chapter,before:[match[3]].filter(Boolean),answers:[],explanations:[],part:"before"};continue;}
+    if(typeof line!=="string"){
+      if(current&&(current.part!=="before"||current.type==="应用题"))current.images.push(line.image);
+      continue;
+    }
+    const heading=line.match(/^(?:[一二三四五六七八九十]+[.．、]\s*)?(单项选择题|多项选择题|单选题|多选题|选择题|判断题|填空题|简答题|问答题|论述题|应用题|绘图题)\s*(?:[（(：:].*)?$/);
+    if(heading){finish();sectionType=heading[1];chapter=line;programming=false;continue;}
+    if(/^第[一二三四五六七八九十百0-9]+[章节]/.test(line)){finish();chapter=line;sectionType="";programming=false;continue;}
+    if(/^(程序题|编程题|代码题|编程练习)/.test(line)){finish();sectionType="";programming=true;continue;}
+    const match=line.match(marker);
+    const number=Number(match?.[1]||match?.[2]),explicitType=match?.[3],body=match?.[4];
+    let hasEvidence=Boolean(match&&(match[1]||optionPattern.test(body)));
+    if(match&&!explicitType&&!programming&&!sectionType&&!hasEvidence){
+      for(let j=i+1;j<Math.min(lines.length,i+7);j++){
+        if(typeof lines[j]!=="string")continue;
+        if(marker.test(lines[j]))break;
+        if(optionPattern.test(lines[j])||/^(?:参考答案|答案|答)\s*[：:]/.test(lines[j])){
+          hasEvidence=true;
+          break;
+        }
+      }
+    }
+    const nextProgram=programming&&(!current||number===current.number+1);
+    if(match&&(explicitType||nextProgram||(!programming&&(sectionType||hasEvidence)))){
+      finish();
+      current={number,type:explicitType||(programming?"程序题":sectionType),chapter,before:[body].filter(Boolean),answers:[],images:[],explanations:[],part:"before"};
+      continue;
+    }
     if(!current)continue;
-    const answerMatch=line.match(/^\s*(?:参考答案|答案)\s*[：:]\s*(.*)$/),explanationMatch=line.match(/^\s*(?:答案解析|解析)\s*[：:]\s*(.*)$/);
+    const answerMatch=line.match(/^\s*(?:参考答案|答案|答)\s*[：:]\s*(.*)$/),explanationMatch=line.match(/^\s*(?:答案解析|解析)\s*[：:]\s*(.*)$/);
     if(explanationMatch){current.part="explanation";if(explanationMatch[1])current.explanations.push(explanationMatch[1]);}
     else if(answerMatch&&current.part==="before"){current.part="answer";if(answerMatch[1])current.answers.push(answerMatch[1]);}
     else if(current.part==="before")current.before.push(line);else if(current.part==="answer")current.answers.push(line);else current.explanations.push(line);
