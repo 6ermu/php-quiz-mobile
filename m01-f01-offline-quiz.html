@@ -5,7 +5,7 @@
 模块：M01 Mobile Quiz Pages
 类型：业务实现
 职责：提供手机与电脑浏览器可用的通用题库练习、Word 导入、题目去重、历史答案回显、错题、会话续做和应用化界面。
-主要函数/类型/入口：题库数据、dedupeQuestions、Word DOCX 本地解析、activateBank、rebuild、saveSession、restoreRecordedState、submitObjective、revealManual
+主要函数/类型/入口：dedupeQuestions、activateBank、rebuild、saveSession、restartGroup、restoreRecordedState、submitObjective、revealManual、Word DOCX 本地解析
 Agent 阅读提示：先阅读页面结构与内嵌 question-data，再沿内嵌脚本确认题库状态和交互边界。
 版权：狐一狐版权声明占位符
 -->
@@ -250,7 +250,31 @@ byId("submitAnswer").addEventListener("click",submitObjective);byId("showReferen
 byId("redoAnswer").addEventListener("click",()=>{const q=currentQuestion();delete records[recordKey(q)];persist();render();});
 byId("manualGrade").addEventListener("click",(event)=>{const button=event.target.closest("button[data-grade]");if(!button)return;const q=currentQuestion();saveRecord(q,button.dataset.grade,byId("manualGrade").dataset.userAnswer);byId("feedbackTitle").textContent=button.dataset.grade==="correct"?"已记为答对":"已加入错题";byId("feedbackTitle").className="feedback-title "+(button.dataset.grade==="correct"?"good":"bad");byId("manualGrade").classList.add("hidden");});
 byId("previousButton").addEventListener("click",()=>move(-1));byId("nextButton").addEventListener("click",()=>move(1));
-byId("restartGroup").addEventListener("click",()=>{index=0;render();});
+function restartGroup(){
+  if(!active.length)return;
+  const answeredKeys=active.map(recordKey).filter((key)=>Object.hasOwn(records,key));
+  if(answeredKeys.length){
+    const confirmed=window.confirm("清空本组 "+answeredKeys.length+" 道题的作答记录，并从第一题重新开始？");
+    if(!confirmed)return;
+    const previousRecords=records;
+    records={...records};
+    for(const key of answeredKeys)delete records[key];
+    if(!persist()){
+      records=previousRecords;
+      window.alert("无法保存清空后的记录，请检查浏览器存储权限或空间。");
+      return;
+    }
+    // 清空后这批题已不满足错题筛选，切换到相同章节和题型的未作答列表。
+    if(modeFilter.value==="wrong"){
+      modeFilter.value="unanswered";
+      rebuild();
+      return;
+    }
+  }
+  index=0;
+  render();
+}
+byId("restartGroup").addEventListener("click",restartGroup);
 byId("reviewWrong").addEventListener("click",()=>{modeFilter.value="wrong";rebuild();});
 byId("filterToggle").addEventListener("click",()=>{const toolbar=document.querySelector(".toolbar"),expanded=toolbar.classList.toggle("expanded");byId("filterToggle").setAttribute("aria-expanded",String(expanded));});
 document.addEventListener("keydown",(event)=>{if(event.altKey&&event.key==="ArrowRight"){move(1);return;}if(event.altKey&&event.key==="ArrowLeft"){move(-1);return;}const tag=event.target&&event.target.tagName;if(tag==="INPUT"||tag==="TEXTAREA"||tag==="SELECT")return;if(/^[1-4]$/.test(event.key)){const option=byId("answerOptions").children[Number(event.key)-1];if(option){event.preventDefault();option.querySelector("input").click();}return;}if(event.key==="Enter"){const q=currentQuestion();if(q&&q.kind==="choice"&&q.multi&&!locked)submitObjective();else if(!byId("feedback").classList.contains("hidden"))move(1);}});
