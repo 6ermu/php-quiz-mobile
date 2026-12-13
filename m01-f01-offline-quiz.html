@@ -537,8 +537,17 @@ async function readDocxParagraphs(file){
 }
 function parseImportedQuestions(lines){
   const questions=[];let current=null,chapter="未分章",programming=false,sectionType="";
+  const normalizedLines=[];
+  lines.forEach((line)=>{
+    if(typeof line!=="string"){normalizedLines.push(line);return;}
+    const answerLabel=/(?:【(?:参考答案|答案)】|参考答案|答案)\s*[：:]/g,match=answerLabel.exec(line);
+    if(match&&match.index>0){normalizedLines.push(line.slice(0,match.index).trim(),line.slice(match.index).trim());}
+    else normalizedLines.push(line);
+  });
   const marker=/^\s*(?:第\s*(\d+)\s*题[：:]?|(\d+)\s*[.．、)）])\s*(?:【([^】]+)】)?\s*(.*)$/;
   const optionPattern=/(?<![A-Za-z0-9])[A-D][.．、]\s*/;
+  const shortQuestionStart=/^(?:请简述|简述|说明|比较|分析|阐述|概述|解释|列出|什么是|如何|谈谈)/;
+  const programQuestionStart=/^(?:(?:模拟实现|已知|编写一个|编写.*要求|使用Vue|请在.*项目中编写|假设项目中)|\d+[.．、]\s*(?:请|使用Vue|编写|假设|已知|模拟))/i;
   function finish(){
     if(!current)return;
     const stem=[],optionMap={};
@@ -556,48 +565,77 @@ function parseImportedQuestions(lines){
     }
     const compact=answer.replace(/[\s、,，/；;]/g,"");let labels=/^[A-D]{1,4}$/.test(compact)?Array.from(compact):Array.from(answer.matchAll(/(?:^|[^A-Za-z0-9])([A-D])(?:[.、,，]|$)/g),m=>m[1]);
     let kind="manual",multi=false,judgment="";
-    if(current.images.length||type==="应用题"||type==="绘图题")kind="manual";
+    if(current.images.length||type==="应用题"||type==="绘图题"||/程序|编程/.test(type))kind="manual";
     else if(/判断|正误/.test(type)||(!options.length&&/^(对|错|正确|错误|√|×|T|F)$/i.test(compact))){kind="judgment";judgment=/^(错|错误|×|F)$/i.test(compact)?"false":/^(对|正确|√|T)$/i.test(compact)?"true":"";}
-    else if(/填空/.test(type)||(!programming&&!options.length&&/_{2,}|（\s*）|\(\s*\)/.test(stem.join("\n"))))kind="fill";
+    else if(/填空/.test(type)||(!programming&&!/程序|编程/.test(type)&&!options.length&&/_{2,}|（\s*）|\(\s*\)/.test(stem.join("\n"))))kind="fill";
     else if(options.length||/选择|选题/.test(type)){kind="choice";multi=/多选|多项/.test(type)||labels.length>1;}
     else kind="manual";
     if((kind==="choice"&&(options.length<2||!labels.length||labels.some(label=>!options.some(option=>option.label===label))))||
        (kind==="judgment"&&!judgment))kind="manual";
     questions.push({id:"q"+(questions.length+1),number:current.number,chapter:current.chapter||chapter,type:type||(kind==="choice"?(multi?"多选题":"单选题"):kind==="judgment"?"判断题":kind==="fill"?"填空题":"问答题"),kind:kind,multi:multi,stem:stemText,options:options,answer:answer,answerImages:current.images,answer_labels:labels,judgment_answer:judgment,explanation:current.explanations.join("\n").trim()});current=null;
   }
-  for(let i=0;i<lines.length;i++){
-    const line=lines[i];
+  for(let i=0;i<normalizedLines.length;i++){
+    const line=normalizedLines[i];
     if(typeof line!=="string"){
       if(current&&(current.part!=="before"||current.type==="应用题"))current.images.push(line.image);
       continue;
     }
-    const heading=line.match(/^(?:[一二三四五六七八九十]+[.．、]\s*)?(单项选择题|多项选择题|单选题|多选题|选择题|判断题|填空题|简答题|问答题|论述题|应用题|绘图题)\s*(?:[（(：:].*)?$/);
+    const taggedQuestion=line.match(/^\s*【(单项选择题|多项选择题|单选题|多选题|判断题|填空题|简答题|问答题|论述题|程序题|编程题|应用题|绘图题)】\s*(.*)$/);
+    if(taggedQuestion){
+      finish();
+      sectionType=taggedQuestion[1];
+      if(taggedQuestion[2].trim())current={number:questions.length+1,type:sectionType,chapter,before:[taggedQuestion[2]],answers:[],images:[],explanations:[],part:"before"};
+      continue;
+    }
+    const heading=line.match(/^(?:[一二三四五六七八九十]+[.．、]\s*)?(单项选择题|多项选择题|单选题|多选题|选择题|判断题|填空题|简答题|问答题|论述题|程序题|编程题|应用题|绘图题)\s*(?:[（(：:].*)?$/);
     if(heading){finish();sectionType=heading[1];chapter=line;programming=false;continue;}
     if(/^第[一二三四五六七八九十百0-9]+[章节]/.test(line)){finish();chapter=line;sectionType="";programming=false;continue;}
     if(/^(程序题|编程题|代码题|编程练习)/.test(line)){finish();sectionType="";programming=true;continue;}
     const match=line.match(marker);
     const number=Number(match?.[1]||match?.[2]),explicitType=match?.[3],body=match?.[4];
+    const shortQuestionText=match?body:line;
+    const programTaskStart=/编程|程序/.test(current?.type||"")&&match&&programQuestionStart.test(line);
+    const programRequirement=current?.part==="before"&&/编程|程序/.test(current.type)&&match&&!programQuestionStart.test(line);
     let hasEvidence=Boolean(match&&(match[1]||optionPattern.test(body)));
     if(match&&!explicitType&&!programming&&!sectionType&&!hasEvidence){
-      for(let j=i+1;j<Math.min(lines.length,i+7);j++){
-        if(typeof lines[j]!=="string")continue;
-        if(marker.test(lines[j]))break;
-        if(optionPattern.test(lines[j])||/^(?:参考答案|答案|答)\s*[：:]/.test(lines[j])){
+      for(let j=i+1;j<Math.min(normalizedLines.length,i+7);j++){
+        if(typeof normalizedLines[j]!=="string")continue;
+        if(marker.test(normalizedLines[j]))break;
+        if(optionPattern.test(normalizedLines[j])||/^(?:【(?:参考答案|答案)】|参考答案|答案|答)\s*[：:]?/.test(normalizedLines[j])){
           hasEvidence=true;
           break;
         }
       }
     }
     const nextProgram=programming&&(!current||number===current.number+1);
-    if(match&&(explicitType||nextProgram||(!programming&&(sectionType||hasEvidence)))){
+    const shortAnswerContinuation=current?.part==="answer"&&/简答|问答|论述/.test(current.type)&&!shortQuestionStart.test(shortQuestionText);
+    if(programRequirement){current.before.push(line);continue;}
+    if(programTaskStart){
+      const existingStem=normalizeQuestionPart(current.before.join("\n"));
+      if(current.part==="before"&&existingStem.includes(normalizeQuestionPart(body)))continue;
+      finish();current={number:number||questions.length+1,type:sectionType,chapter,before:[body].filter(Boolean),answers:[],images:[],explanations:[],part:"before"};continue;
+    }
+    const programAnswerContinuation=current?.part==="answer"&&/程序|编程/.test(current.type);
+    if(match&&!shortAnswerContinuation&&!programAnswerContinuation&&(explicitType||nextProgram||(!programming&&(sectionType||hasEvidence)))){
       finish();
       current={number,type:explicitType||(programming?"程序题":sectionType),chapter,before:[body].filter(Boolean),answers:[],images:[],explanations:[],part:"before"};
       continue;
     }
+    if(!current&&sectionType&&!/^(?:[A-D][.．、]|【(?:答案|参考答案|解析)】|参考答案|答案|解析)/.test(line)){
+      current={number:questions.length+1,type:sectionType,chapter,before:[line],answers:[],images:[],explanations:[],part:"before"};
+      continue;
+    }
     if(!current)continue;
-    const answerMatch=line.match(/^\s*(?:参考答案|答案|答)\s*[：:]\s*(.*)$/),explanationMatch=line.match(/^\s*(?:答案解析|解析)\s*[：:]\s*(.*)$/);
+    const answerMatch=line.match(/^\s*(?:【(?:参考答案|答案)】|参考答案|答案|答)\s*[：:]?\s*(.*)$/),explanationMatch=line.match(/^\s*(?:【解析】|答案解析|解析)\s*[：:]\s*(.*)$/);
     if(explanationMatch){current.part="explanation";if(explanationMatch[1])current.explanations.push(explanationMatch[1]);}
     else if(answerMatch&&current.part==="before"){current.part="answer";if(answerMatch[1])current.answers.push(answerMatch[1]);}
+    else if(current.part==="answer"&&/程序|编程/.test(current.type)&&!programQuestionStart.test(line)){current.answers.push(line);}
+    else if(current.part==="answer"&&/简答|问答|论述/.test(current.type)&&!shortQuestionStart.test(shortQuestionText)){
+      current.answers.push(line);
+    }
+    else if(current.part==="answer"&&/简答|问答|论述/.test(current.type)&&shortQuestionStart.test(shortQuestionText)){finish();current={number:questions.length+1,type:sectionType,chapter,before:[shortQuestionText],answers:[],images:[],explanations:[],part:"before"};}
+    else if(current.part==="answer"&&/程序|编程/.test(current.type)&&programQuestionStart.test(line)){finish();current={number:questions.length+1,type:sectionType,chapter,before:[line],answers:[],images:[],explanations:[],part:"before"};}
+    else if(current.part==="answer"&&sectionType&&!(optionPattern.test(line))){finish();current={number:questions.length+1,type:sectionType,chapter,before:[line],answers:[],images:[],explanations:[],part:"before"};}
     else if(current.part==="before")current.before.push(line);else if(current.part==="answer")current.answers.push(line);else current.explanations.push(line);
   }
   finish();return questions;
